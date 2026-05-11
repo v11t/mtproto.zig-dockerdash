@@ -538,6 +538,8 @@ Published `linux/amd64` images are built with a portable CPU profile (`-Dcpu=x86
 
 > For production censorship-bypass deployments, prefer the native `mtbuddy install` flow. OS-level mitigations (iptables TCPMSS, nfqws, tunnel policy routing, masking/recovery units) are not applied inside the container; only the proxy binary runs there.
 
+This fork also includes an experimental single-container dashboard packaging under [`hack/docker-dashboard`](hack/docker-dashboard/README.md). It runs `mtproto-proxy` and the dashboard together, with the dashboard using container logs and a local supervisor instead of `systemctl`/`journalctl`.
+
 ---
 
 ## Trust & Security

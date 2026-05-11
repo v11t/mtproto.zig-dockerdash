@@ -6,12 +6,14 @@ import json
 import os
 import re
 import secrets
+import signal
 import time
 import threading
 import queue
 import subprocess
 import sys
 import shutil
+from collections import deque
 from pathlib import Path
 from urllib.parse import quote
 
@@ -30,11 +32,38 @@ from fastapi.staticfiles import StaticFiles
 import uvicorn
 
 
+def _env_bool(name: str, default: bool = False) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+CONTAINER_MODE = _env_bool("MTPROTO_DASHBOARD_CONTAINER")
+PROXY_CONFIG_PATH = os.getenv("MTPROTO_CONFIG_PATH", "").strip()
+PROXY_LOG_PATH = Path(os.getenv("MTPROTO_PROXY_LOG", "/var/log/mtproto-proxy/proxy.log"))
+SUPERVISOR_PID_PATH = Path(
+    os.getenv("MTPROTO_SUPERVISOR_PID", "/run/mtproto-proxy/supervisor.pid")
+)
+
+
 def _proxy_config_candidates():
-    return [
+    candidates = []
+    if PROXY_CONFIG_PATH:
+        candidates.append(Path(PROXY_CONFIG_PATH))
+    candidates.extend([
         Path(__file__).parent.parent / "config.toml",  # /opt/mtproto-proxy/config.toml
         Path("/opt/mtproto-proxy/config.toml"),
-    ]
+    ])
+
+    unique = []
+    seen = set()
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        unique.append(candidate)
+    return unique
 
 
 def _load_dashboard_config() -> dict:
@@ -100,7 +129,7 @@ def _proxy_version() -> str | None:
     version = None
 
     # 1. Try running the binary
-    for binary in ("/opt/mtproto-proxy/mtproto-proxy",):
+    for binary in ("/opt/mtproto-proxy/mtproto-proxy", "/usr/local/bin/mtproto-proxy"):
         if not Path(binary).is_file():
             continue
         try:
@@ -151,7 +180,68 @@ _log_buffer = queue.Queue(maxsize=500)
 _log_thread_started = False
 
 
-def _log_reader_thread():
+def _classify_log_entry(text: str) -> dict:
+    cls = "info"
+    low = text.lower()
+    if "error" in low or "err(" in text:
+        cls = "error"
+    elif "warn" in low:
+        cls = "warn"
+    elif "drops:" in text:
+        cls = "drops"
+    elif "conn stats:" in text:
+        cls = "stats"
+
+    m = re.match(r"^.*?\s+\S+\s+\S+\[\d+\]:\s*(.*)", text)
+    short = m.group(1) if m else text
+    return {"text": short, "cls": cls, "ts": time.strftime("%H:%M:%S")}
+
+
+def _put_log_entry(text: str):
+    entry = _classify_log_entry(text)
+    try:
+        _log_buffer.put_nowait(entry)
+    except queue.Full:
+        try:
+            _log_buffer.get_nowait()
+        except queue.Empty:
+            pass
+        _log_buffer.put_nowait(entry)
+
+
+def _read_proxy_log_tail(limit: int = 80) -> list[str]:
+    try:
+        with PROXY_LOG_PATH.open("r", encoding="utf-8", errors="replace") as f:
+            return [line.rstrip("\n") for line in deque(f, maxlen=limit)]
+    except Exception:
+        return []
+
+
+def _container_log_reader_thread():
+    while True:
+        try:
+            PROXY_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            PROXY_LOG_PATH.touch(exist_ok=True)
+
+            for text in _read_proxy_log_tail(80):
+                if text.strip():
+                    _put_log_entry(text.strip())
+
+            with PROXY_LOG_PATH.open("r", encoding="utf-8", errors="replace") as f:
+                f.seek(0, os.SEEK_END)
+                while True:
+                    line = f.readline()
+                    if line:
+                        text = line.strip()
+                        if text:
+                            _put_log_entry(text)
+                        continue
+                    time.sleep(0.5)
+        except Exception:
+            time.sleep(2)
+
+
+def _journal_log_reader_thread():
     while True:
         try:
             proc = subprocess.Popen(
@@ -164,30 +254,18 @@ def _log_reader_thread():
                 text = line.strip()
                 if not text:
                     continue
-                cls = "info"
-                if "error" in text.lower() or "err(" in text:
-                    cls = "error"
-                elif "warn" in text.lower():
-                    cls = "warn"
-                elif "drops:" in text:
-                    cls = "drops"
-                elif "conn stats:" in text:
-                    cls = "stats"
-                m = re.match(r"^.*?\s+\S+\s+\S+\[\d+\]:\s*(.*)", text)
-                short = m.group(1) if m else text
-                entry = {"text": short, "cls": cls, "ts": time.strftime("%H:%M:%S")}
-                try:
-                    _log_buffer.put_nowait(entry)
-                except queue.Full:
-                    try:
-                        _log_buffer.get_nowait()
-                    except queue.Empty:
-                        pass
-                    _log_buffer.put_nowait(entry)
+                _put_log_entry(text)
             proc.wait()
         except Exception:
             pass
         time.sleep(2)
+
+
+def _log_reader_thread():
+    if CONTAINER_MODE:
+        _container_log_reader_thread()
+    else:
+        _journal_log_reader_thread()
 
 
 def ensure_log_thread():
@@ -221,12 +299,15 @@ def _drain_to_recent():
 
 def _proxy_stats() -> dict:
     try:
-        out = subprocess.check_output(
-            ["journalctl", "-u", "mtproto-proxy", "--no-pager", "-n", "40"],
-            text=True,
-            timeout=3,
-            stderr=subprocess.DEVNULL,
-        )
+        if CONTAINER_MODE:
+            out = "\n".join(_read_proxy_log_tail(200))
+        else:
+            out = subprocess.check_output(
+                ["journalctl", "-u", "mtproto-proxy", "--no-pager", "-n", "40"],
+                text=True,
+                timeout=3,
+                stderr=subprocess.DEVNULL,
+            )
         s = dict(
             active=0,
             max=0,
@@ -1007,25 +1088,35 @@ def _routing_status() -> dict:
 
 
 def _unit_active(unit: str) -> bool:
-    return (
-        subprocess.run(
-            ["systemctl", "is-active", "--quiet", unit],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        ).returncode
-        == 0
-    )
+    if CONTAINER_MODE:
+        return False
+    try:
+        return (
+            subprocess.run(
+                ["systemctl", "is-active", "--quiet", unit],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).returncode
+            == 0
+        )
+    except Exception:
+        return False
 
 
 def _unit_enabled(unit: str) -> bool:
-    return (
-        subprocess.run(
-            ["systemctl", "is-enabled", "--quiet", unit],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        ).returncode
-        == 0
-    )
+    if CONTAINER_MODE:
+        return False
+    try:
+        return (
+            subprocess.run(
+                ["systemctl", "is-enabled", "--quiet", unit],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).returncode
+            == 0
+        )
+    except Exception:
+        return False
 
 
 def _probe_mask_endpoint(target: str, port: int) -> bool:
@@ -1226,16 +1317,24 @@ def _find_config_path() -> Path | None:
 
 
 def _restart_proxy():
-    """Restart mtproto-proxy systemd service."""
-    try:
-        subprocess.run(
-            ["systemctl", "restart", "mtproto-proxy"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=10,
-        )
-    except Exception:
-        pass
+    """Restart mtproto-proxy through systemd or the Docker supervisor."""
+    if CONTAINER_MODE:
+        try:
+            pid_text = SUPERVISOR_PID_PATH.read_text(encoding="utf-8").strip()
+            if pid_text:
+                os.kill(int(pid_text), signal.SIGHUP)
+        except Exception:
+            pass
+    else:
+        try:
+            subprocess.run(
+                ["systemctl", "restart", "mtproto-proxy"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+            )
+        except Exception:
+            pass
     # Invalidate caches
     _users_cache["ts"] = 0
     _mask_cache["ts"] = 0

@@ -1,0 +1,39 @@
+[general]
+use_middle_proxy = true
+
+[upstream]
+type = "direct"
+
+[server]
+port = 9443
+public_ip = "89.167.25.200"
+max_connections = 512
+idle_timeout_sec = 300
+handshake_timeout_sec = 60
+middleproxy_buffer_kb = 1024
+log_level = "info"
+rate_limit_per_subnet = 30
+
+[monitor]
+# Bind to all interfaces inside the container; compose publishes it to host localhost.
+host = "0.0.0.0"
+port = 61208
+
+[metrics]
+enabled = true
+host = "0.0.0.0"
+port = 9400
+
+[censorship]
+tls_domain = "wb.ru"
+mask = true
+desync = true
+drs = true
+fast_mode = true
+
+[access.users]
+# Replace before starting.
+victor = "00112233445566778899aabbccddeeff"
+
+[access.direct_users]
+

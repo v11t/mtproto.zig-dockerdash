@@ -1,0 +1,28 @@
+services:
+  mtproto-dockerdash:
+    build:
+      context: ../..
+      dockerfile: hack/docker-dashboard/Dockerfile
+    image: mtproto-zig-dockerdash:local
+    container_name: mtproto-zig-dockerdash
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 20s
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+      nproc: 65535
+    volumes:
+      - ./config.toml:/opt/mtproto-proxy/config.toml:rw
+      - mtproto-logs:/var/log/mtproto-proxy
+      - mtproto-run:/run/mtproto-proxy
+    ports:
+      - "9443:9443"
+      - "127.0.0.1:61208:61208"
+      - "127.0.0.1:9400:9400"
+
+volumes:
+  mtproto-logs:
+  mtproto-run:
+
